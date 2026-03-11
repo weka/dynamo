@@ -6,6 +6,8 @@ use std::sync::Arc;
 use clap::Parser;
 use tokio::net::TcpListener;
 
+use dynamo_runtime::{DistributedRuntime, Runtime, Worker, logging};
+
 mod indexer;
 mod listener;
 mod recovery;
@@ -45,8 +47,17 @@ struct Cli {
     /// Comma-separated peer URLs for P2P recovery (e.g. "http://host1:8090,http://host2:8091")
     #[arg(long)]
     peers: Option<String>,
+
+    /// Dynamo namespace to register the indexer component under
+    #[arg(long, default_value = "default")]
+    namespace: String,
+
+    /// Component name for this indexer in the Dynamo runtime
+    #[arg(long, default_value = "kv-indexer")]
+    component_name: String,
 }
 
+/// Returns `Vec<(worker_id: u64, dp_rank: u32, address: String)>`.
 fn parse_workers(s: &str) -> Vec<(u64, u32, String)> {
     s.split(',')
         .filter(|entry| !entry.is_empty())
@@ -63,17 +74,27 @@ fn parse_workers(s: &str) -> Vec<(u64, u32, String)> {
         .collect()
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
+fn main() -> anyhow::Result<()> {
+    // Parse CLI args before Worker takes over, since Worker::from_settings()
+    // consumes env/config and we need CLI args available in the async app closure.
     let cli = Cli::parse();
 
+    logging::init();
+    let worker = Worker::from_settings()?;
+    worker.execute(move |runtime| app(runtime, cli))
+}
+
+async fn app(runtime: Runtime, cli: Cli) -> anyhow::Result<()> {
+    let distributed_runtime = DistributedRuntime::from_settings(runtime).await?;
+    let cancel_token = distributed_runtime.primary_token();
+
+    // Register this indexer as a component in the Dynamo runtime.
+    // This makes it discoverable by other components (routers, workers).
+    let _component = distributed_runtime
+        .namespace(&cli.namespace)?
+        .component(&cli.component_name)?;
+
+    // TODO: discover peers from runtime discovery
     let peers: Vec<String> = cli
         .peers
         .as_deref()
@@ -86,6 +107,8 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_default();
 
     tracing::info!(
+        namespace = %cli.namespace,
+        component = %cli.component_name,
         block_size = ?cli.block_size,
         port = cli.port,
         threads = cli.threads,
@@ -139,7 +162,13 @@ async fn main() -> anyhow::Result<()> {
     let app = create_router(state);
     let listener = TcpListener::bind(("0.0.0.0", cli.port)).await?;
     tracing::info!("HTTP server listening on 0.0.0.0:{}", cli.port);
-    axum::serve(listener, app).await?;
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            cancel_token.cancelled().await;
+            tracing::info!("Received shutdown signal, stopping HTTP server");
+        })
+        .await?;
 
     Ok(())
 }
