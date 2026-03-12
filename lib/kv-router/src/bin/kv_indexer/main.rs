@@ -6,13 +6,21 @@ use std::sync::Arc;
 use clap::Parser;
 use tokio::net::TcpListener;
 
-use dynamo_runtime::{DistributedRuntime, Runtime, Worker, logging};
+use dynamo_runtime::{
+    DistributedRuntime, Runtime, Worker, logging,
+    pipeline::{SingleIn, ManyOut, network::Ingress},
+};
 
+use dynamo_kv_router::indexer::{IndexerQueryRequest, IndexerQueryResponse, KV_INDEXER_QUERY_ENDPOINT};
+
+mod discovery;
 mod indexer;
 mod listener;
+mod query_engine;
 mod recovery;
 mod registry;
 mod server;
+mod subscriber;
 
 use registry::WorkerRegistry;
 use server::{AppState, create_router};
@@ -55,6 +63,10 @@ struct Cli {
     /// Component name for this indexer in the Dynamo runtime
     #[arg(long, default_value = "kv-indexer")]
     component_name: String,
+
+    /// Component name that workers register under (for event plane subscription)
+    #[arg(long, default_value = "backend")]
+    worker_component: String,
 }
 
 /// Returns `Vec<(worker_id: u64, dp_rank: u32, address: String)>`.
@@ -90,7 +102,7 @@ async fn app(runtime: Runtime, cli: Cli) -> anyhow::Result<()> {
 
     // Register this indexer as a component in the Dynamo runtime.
     // This makes it discoverable by other components (routers, workers).
-    let _component = distributed_runtime
+    let component = distributed_runtime
         .namespace(&cli.namespace)?
         .component(&cli.component_name)?;
 
@@ -114,15 +126,50 @@ async fn app(runtime: Runtime, cli: Cli) -> anyhow::Result<()> {
         threads = cli.threads,
         model_name = %cli.model_name,
         tenant_id = %cli.tenant_id,
+        worker_component = %cli.worker_component,
         num_peers = peers.len(),
         "Starting standalone KV cache indexer"
     );
 
-    let registry = WorkerRegistry::new(cli.threads);
+    let registry = Arc::new(WorkerRegistry::new(cli.threads));
 
-    // Register initial workers — connects ZMQ sockets but listeners wait
-    // for the ready signal. This ensures ZMQ subscription handshakes begin
-    // before P2P recovery fetches the dump from a peer.
+    let engine = Arc::new(query_engine::IndexerQueryEngine {
+        registry: registry.clone(),
+    });
+    let ingress = Ingress::<
+        SingleIn<IndexerQueryRequest>,
+        ManyOut<IndexerQueryResponse>,
+    >::for_engine(engine)?;
+
+    component
+        .endpoint(KV_INDEXER_QUERY_ENDPOINT)
+        .endpoint_builder()
+        .handler(ingress)
+        .graceful_shutdown(true)
+        .start()
+        .await?;
+
+    tracing::info!(
+        endpoint = KV_INDEXER_QUERY_ENDPOINT,
+        "Query endpoint registered"
+    );
+
+    discovery::spawn_discovery_watcher(
+        &distributed_runtime,
+        registry.clone(),
+        cancel_token.clone(),
+    )
+    .await?;
+
+    subscriber::spawn_event_subscriber(
+        &distributed_runtime,
+        &cli.namespace,
+        &cli.worker_component,
+        registry.clone(),
+        cancel_token.clone(),
+    )
+    .await?;
+
     if let Some(ref workers_str) = cli.workers {
         let block_size = cli.block_size.ok_or_else(|| {
             anyhow::anyhow!("--block-size is required when --workers is specified")
@@ -157,7 +204,9 @@ async fn app(runtime: Runtime, cli: Cli) -> anyhow::Result<()> {
     // Signal ready — unblocks all ZMQ listeners to start draining buffered events
     registry.signal_ready();
 
-    let state = Arc::new(AppState { registry });
+    let state = Arc::new(AppState {
+        registry: registry,
+    });
 
     let app = create_router(state);
     let listener = TcpListener::bind(("0.0.0.0", cli.port)).await?;

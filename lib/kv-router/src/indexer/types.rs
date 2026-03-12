@@ -89,6 +89,59 @@ impl MaybeError for WorkerKvQueryResponse {
     }
 }
 
+// -------
+// Standalone indexer query types (request plane)
+// -------
+
+/// Endpoint name for the standalone KV indexer query service.
+pub const KV_INDEXER_QUERY_ENDPOINT: &str = "kv_indexer_query";
+
+/// Request to query the standalone KV indexer for overlap scores.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct IndexerQueryRequest {
+    /// Block hashes to find matches for in the radix tree.
+    pub block_hashes: Vec<LocalBlockHash>,
+}
+
+/// Response from the standalone KV indexer.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum IndexerQueryResponse {
+    /// Overlap scores per worker.
+    Scores(OverlapScores),
+    /// An error occurred processing the query.
+    Error(String),
+}
+
+#[cfg(feature = "metrics")]
+impl MaybeError for IndexerQueryResponse {
+    fn from_err(err: impl std::error::Error + 'static) -> Self {
+        IndexerQueryResponse::Error(err.to_string())
+    }
+
+    fn err(&self) -> Option<DynamoError> {
+        match self {
+            IndexerQueryResponse::Error(msg) => Some(DynamoError::msg(msg.clone())),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(not(feature = "metrics"))]
+impl MaybeError for IndexerQueryResponse {
+    fn from_err(err: impl std::error::Error + 'static) -> Self {
+        IndexerQueryResponse::Error(err.to_string())
+    }
+
+    fn err(&self) -> Option<Box<dyn std::error::Error + Send + Sync>> {
+        match self {
+            IndexerQueryResponse::Error(msg) => {
+                Some(Box::new(std::io::Error::new(std::io::ErrorKind::Other, msg.clone())))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// A request to find matches in the Radix Tree.
 pub struct MatchRequest {
     /// A vector of `LocalBlockHash` representing the sequence to match.

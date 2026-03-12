@@ -9,7 +9,7 @@ use dashmap::mapref::one::Ref;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use dynamo_kv_router::protocols::WorkerId;
+use dynamo_kv_router::protocols::{LocalBlockHash, OverlapScores, WorkerId};
 
 use super::indexer::{Indexer, create_indexer};
 use super::listener::run_zmq_listener;
@@ -34,6 +34,8 @@ pub struct WorkerRegistry {
     workers: DashMap<WorkerId, WorkerEntry>,
     indexers: DashMap<IndexerKey, IndexerEntry>,
     peers: DashMap<String, ()>,
+    /// Workers added via MDC discovery (no ZMQ listener). Maps worker_id → indexer key.
+    discovered_workers: DashMap<WorkerId, IndexerKey>,
     num_threads: usize,
     ready_tx: watch::Sender<bool>,
     ready_rx: watch::Receiver<bool>,
@@ -46,6 +48,7 @@ impl WorkerRegistry {
             workers: DashMap::new(),
             indexers: DashMap::new(),
             peers: DashMap::new(),
+            discovered_workers: DashMap::new(),
             num_threads,
             ready_tx,
             ready_rx,
@@ -298,5 +301,88 @@ impl WorkerRegistry {
                 )
             })
             .collect()
+    }
+
+    // ---------------------------------------------------------------
+    // Discovery-based worker management (no ZMQ listener)
+    // ---------------------------------------------------------------
+
+    /// Register a worker discovered via MDC. Creates the indexer if needed but
+    /// does NOT start a ZMQ listener — events arrive via the event plane.
+    pub fn add_worker_from_discovery(
+        &self,
+        instance_id: WorkerId,
+        model_name: String,
+        tenant_id: String,
+        block_size: u32,
+    ) -> Result<()> {
+        let key = IndexerKey {
+            model_name,
+            tenant_id,
+        };
+
+        let indexer_entry = self.indexers.entry(key.clone()).or_insert_with(|| {
+            tracing::info!(
+                model_name = %key.model_name,
+                tenant_id = %key.tenant_id,
+                block_size,
+                "Creating new indexer (discovery)"
+            );
+            IndexerEntry {
+                indexer: create_indexer(block_size, self.num_threads),
+                block_size,
+            }
+        });
+
+        if indexer_entry.block_size != block_size {
+            bail!(
+                "block_size mismatch for model={} tenant={}: existing={}, requested={}",
+                key.model_name,
+                key.tenant_id,
+                indexer_entry.block_size,
+                block_size
+            );
+        }
+        drop(indexer_entry);
+
+        self.discovered_workers.insert(instance_id, key);
+        Ok(())
+    }
+
+    /// Remove a worker that was discovered via MDC.
+    pub async fn remove_worker_from_discovery(&self, instance_id: WorkerId) {
+        if let Some((_, key)) = self.discovered_workers.remove(&instance_id) {
+            if let Some(ie) = self.indexers.get(&key) {
+                ie.indexer.remove_worker(instance_id).await;
+            }
+        } else {
+            tracing::debug!(
+                instance_id,
+                "remove_worker_from_discovery: worker not in discovered_workers map"
+            );
+        }
+    }
+
+    /// Look up the indexer responsible for a given worker_id.
+    /// Checks both discovery-registered and CLI-registered workers.
+    pub fn get_indexer_for_worker(&self, worker_id: WorkerId) -> Option<Indexer> {
+        // Check discovery workers first (more common in runtime mode)
+        if let Some(key) = self.discovered_workers.get(&worker_id) {
+            if let Some(ie) = self.indexers.get(key.value()) {
+                return Some(ie.indexer.clone());
+            }
+        }
+        // Fall back: return the first indexer (legacy mode with --workers)
+        self.indexers.iter().next().map(|ie| ie.indexer.clone())
+    }
+
+    /// Find matches across any available indexer. Used by the query engine.
+    /// For MVP, queries the first available indexer.
+    pub async fn find_matches_any(&self, block_hashes: Vec<LocalBlockHash>) -> Result<OverlapScores> {
+        if let Some(entry) = self.indexers.iter().next() {
+            entry.value().indexer.find_matches(block_hashes).await
+        } else {
+            Ok(OverlapScores::new())
+        }
     }
 }

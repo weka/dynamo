@@ -16,7 +16,7 @@ use dynamo_kv_router::protocols::{LocalBlockHash, WorkerId, compute_block_hash_f
 use super::registry::{IndexerKey, WorkerRegistry};
 
 pub struct AppState {
-    pub registry: WorkerRegistry,
+    pub registry: Arc<WorkerRegistry>,
 }
 
 fn default_tenant() -> String {
