@@ -17,7 +17,7 @@ use super::{
     events::{EventManager, NullEventManager},
     locality::LogicalResources,
     offload::{
-        OffloadFilters, OffloadManager, OffloadManagerConfig, filter::OffloadFilter,
+        OffloadFilters, OffloadManager, OffloadManagerConfig, TransferConfig, filter::OffloadFilter,
         request::BlockResult,
     },
 };
@@ -158,6 +158,7 @@ impl<R: LogicalResources, Metadata: BlockMetadata>
             model_config,
             kvbm_metrics: resources.config.kvbm_metrics.clone(),
             bypass_cpu_mem,
+            transfer_config: TransferConfig::from_env(),
         };
 
         let offload_manager = OffloadManager::new(
@@ -284,6 +285,7 @@ impl<Metadata: BlockMetadata> KvBlockManagerState<locality::Local, Metadata> {
             model_config,
             kvbm_metrics: resources.config.kvbm_metrics.clone(),
             bypass_cpu_mem,
+            transfer_config: TransferConfig::from_env(),
         };
 
         let offload_manager = OffloadManager::new(

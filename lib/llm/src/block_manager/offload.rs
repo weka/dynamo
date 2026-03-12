@@ -69,8 +69,67 @@ use derive_builder::Builder;
 use derive_getters::Getters;
 use dynamo_runtime::utils::task::CriticalTaskExecutionHandle;
 
+/// Runtime-configurable transfer tuning parameters.
+/// Set via environment variables; defaults are production-ready.
+#[derive(Clone, Debug)]
+pub struct TransferConfig {
+    /// Maximum number of blocks in a single transfer batch.
+    /// Env: DYN_KVBM_MAX_TRANSFER_BATCH_SIZE (default: 256)
+    pub max_transfer_batch_size: usize,
+    /// Maximum blocks per NIXL transfer batch. 0 = unlimited (single handle for all blocks).
+    /// Env: DYN_KVBM_MAX_NIXL_BATCH_SIZE (default: 0)
+    pub max_nixl_batch_size: usize,
+    /// Maximum number of concurrent in-flight transfers.
+    /// Env: DYN_KVBM_MAX_CONCURRENT_TRANSFERS (default: 4)
+    pub max_concurrent_transfers: usize,
+}
+
+impl Default for TransferConfig {
+    fn default() -> Self {
+        Self {
+            max_transfer_batch_size: 256,
+            max_nixl_batch_size: 0,
+            max_concurrent_transfers: 4,
+        }
+    }
+}
+
+impl TransferConfig {
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Ok(v) = std::env::var("DYN_KVBM_MAX_TRANSFER_BATCH_SIZE") {
+            if let Ok(n) = v.parse::<usize>() {
+                cfg.max_transfer_batch_size = n;
+            }
+        }
+        if let Ok(v) = std::env::var("DYN_KVBM_MAX_NIXL_BATCH_SIZE") {
+            if let Ok(n) = v.parse::<usize>() {
+                cfg.max_nixl_batch_size = n;
+            }
+        }
+        if let Ok(v) = std::env::var("DYN_KVBM_MAX_CONCURRENT_TRANSFERS") {
+            if let Ok(n) = v.parse::<usize>() {
+                cfg.max_concurrent_transfers = n;
+            }
+        }
+        cfg
+    }
+
+    /// Effective NIXL batch size: 0 means unlimited (usize::MAX for comparisons).
+    pub fn effective_nixl_batch_size(&self) -> usize {
+        if self.max_nixl_batch_size == 0 {
+            usize::MAX
+        } else {
+            self.max_nixl_batch_size
+        }
+    }
+}
+
+// Keep these as pub const so existing test code continues to compile.
+// They reflect the default values used by TransferConfig.
 pub const MAX_CONCURRENT_TRANSFERS: usize = 4;
-pub const MAX_TRANSFER_BATCH_SIZE: usize = 16;
+pub const MAX_TRANSFER_BATCH_SIZE: usize = 256;
+
 
 /// Configuration for creating an OffloadManager
 pub struct OffloadManagerConfig {
@@ -82,6 +141,7 @@ pub struct OffloadManagerConfig {
     pub kvbm_metrics: Option<crate::block_manager::metrics_kvbm::KvbmMetrics>,
     /// If true, offload directly from device (G1) to disk (G3), bypassing host (G2)
     pub bypass_cpu_mem: bool,
+    pub transfer_config: TransferConfig,
 }
 
 /// The offload manager handles all block transfers between different cache levels.
@@ -147,8 +207,8 @@ impl<Locality: LocalityProvider + 'static, Metadata: BlockMetadata>
 
         let pool_config = PoolConfig {
             enable_pool: true,
-            max_concurrent_transfers: MAX_CONCURRENT_TRANSFERS,
-            max_transfer_batch_size: MAX_TRANSFER_BATCH_SIZE,
+            max_concurrent_transfers: config.transfer_config.max_concurrent_transfers,
+            max_transfer_batch_size: config.transfer_config.max_transfer_batch_size,
             num_outer_components: config.model_config.outer_dim,
             num_layers: config.model_config.num_layers,
         };
@@ -179,11 +239,11 @@ impl<Locality: LocalityProvider + 'static, Metadata: BlockMetadata>
             Arc::new(TransferBatcher::new(
                 LocalTransferManager::new(
                     device_offload_transfer_ctx,
-                    MAX_CONCURRENT_TRANSFERS,
+                    config.transfer_config.max_concurrent_transfers,
                     &config.async_rt_handle,
                     config.cancellation_token.clone(),
                 )?,
-                MAX_TRANSFER_BATCH_SIZE,
+                config.transfer_config.max_transfer_batch_size,
                 &config.async_rt_handle,
                 config.cancellation_token.clone(),
             )),
@@ -225,11 +285,11 @@ impl<Locality: LocalityProvider + 'static, Metadata: BlockMetadata>
             Arc::new(TransferBatcher::new(
                 LocalTransferManager::new(
                     transfer_ctx.clone(),
-                    MAX_CONCURRENT_TRANSFERS,
+                    config.transfer_config.max_concurrent_transfers,
                     &config.async_rt_handle,
                     config.cancellation_token.clone(),
                 )?,
-                MAX_TRANSFER_BATCH_SIZE,
+                config.transfer_config.effective_nixl_batch_size(),
                 &config.async_rt_handle,
                 config.cancellation_token.clone(),
             )),
@@ -256,11 +316,11 @@ impl<Locality: LocalityProvider + 'static, Metadata: BlockMetadata>
             Arc::new(TransferBatcher::new(
                 LocalTransferManager::new(
                     transfer_ctx.clone(),
-                    MAX_CONCURRENT_TRANSFERS,
+                    config.transfer_config.max_concurrent_transfers,
                     &config.async_rt_handle,
                     config.cancellation_token.clone(),
                 )?,
-                MAX_TRANSFER_BATCH_SIZE,
+                config.transfer_config.max_transfer_batch_size,
                 &config.async_rt_handle,
                 config.cancellation_token.clone(),
             )),
@@ -282,11 +342,11 @@ impl<Locality: LocalityProvider + 'static, Metadata: BlockMetadata>
             Arc::new(TransferBatcher::new(
                 LocalTransferManager::new(
                     transfer_ctx.clone(),
-                    MAX_CONCURRENT_TRANSFERS,
+                    config.transfer_config.max_concurrent_transfers,
                     &config.async_rt_handle,
                     config.cancellation_token.clone(),
                 )?,
-                MAX_TRANSFER_BATCH_SIZE,
+                config.transfer_config.effective_nixl_batch_size(),
                 &config.async_rt_handle,
                 config.cancellation_token.clone(),
             )),
@@ -313,11 +373,11 @@ impl<Locality: LocalityProvider + 'static, Metadata: BlockMetadata>
                 Arc::new(TransferBatcher::new(
                     LocalTransferManager::new(
                         transfer_ctx.clone(),
-                        MAX_CONCURRENT_TRANSFERS,
+                        config.transfer_config.max_concurrent_transfers,
                         &config.async_rt_handle,
                         config.cancellation_token.clone(),
                     )?,
-                    MAX_TRANSFER_BATCH_SIZE,
+                    config.transfer_config.effective_nixl_batch_size(),
                     &config.async_rt_handle,
                     config.cancellation_token.clone(),
                 )),

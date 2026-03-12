@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// rebuild-trigger: max-transfer-2.0
 
 use super::*;
 
@@ -19,7 +20,6 @@ use crate::block_manager::{
         transfer::{TransferContext, WriteTo, WriteToStrategy},
     },
     connector::scheduler::{SchedulingDecision, TransferSchedulerClient},
-    offload::MAX_TRANSFER_BATCH_SIZE,
     storage::{DeviceStorage, DiskStorage, Local, PinnedStorage},
 };
 
@@ -38,10 +38,8 @@ pub struct ConnectorTransferBatcher {
 }
 
 impl ConnectorTransferBatcher {
-    pub fn new() -> Self {
-        Self {
-            max_batch_size: MAX_TRANSFER_BATCH_SIZE,
-        }
+    pub fn new(max_batch_size: usize) -> Self {
+        Self { max_batch_size }
     }
 
     pub async fn execute_batched_transfer(
@@ -102,6 +100,7 @@ impl BlockTransferHandler {
         disk_blocks: Option<Vec<LocalBlock<DiskStorage, BasicMetadata>>>,
         context: Arc<TransferContext>,
         scheduler_client: Option<TransferSchedulerClient>,
+        max_transfer_batch_size: usize,
         // add worker-connector scheduler client here
     ) -> Result<Self> {
         Ok(Self {
@@ -110,7 +109,7 @@ impl BlockTransferHandler {
             disk: Self::get_local_data(disk_blocks),
             context,
             scheduler_client,
-            batcher: ConnectorTransferBatcher::new(),
+            batcher: ConnectorTransferBatcher::new(max_transfer_batch_size),
         })
     }
 
